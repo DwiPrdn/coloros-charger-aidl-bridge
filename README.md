@@ -145,3 +145,9 @@ adb shell setprop persist.vendor.cos.bridge.debug 0
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+---
+
+## Changelog
+
+- **v1.1.0**: Extend Hold-to-Speed-Up window to 30 min (pausing countdown while thermally throttled ≥ 42°C), responsive 0.8°C thermal recovery hysteresis, enforce both `charge_control_limit` and `constant_charge_current_max`, and 3s single-read idle fast-path (`0%` idle CPU).

@@ -323,8 +323,8 @@ static constexpr int kLevelThermal43      = 11;  // 1800 mA (43.0-43.9 C)
 static constexpr int kLevelThermal44      = 12;  // 1500 mA (44.0-44.9 C)
 static constexpr int kLevelThermal45      = 13;  //  900 mA (>= 45.0 C cool-down protection)
 
-static constexpr int64_t kBoostDurationSec = 600; // 10 minutes
-static constexpr int kDeviceMaxWattage     = 33;  // tanzanite 33W Turbo/SuperVOOC
+static constexpr int64_t kBoostDurationSec = 1800; // 30 minutes (pauses countdown while thermally throttled >= 42 C)
+static constexpr int kDeviceMaxWattage     = 33;   // tanzanite 33W Turbo/SuperVOOC
 
 namespace {
 
@@ -480,12 +480,12 @@ struct HwSnapshot {
 // ============================================================================
 
 // Tiers:
-//   0: < 40.0 C (recover < 38.5 C)
-//   1: >= 40.0 C (recover < 38.5 C) -> warm taper for boost (4500 mA)
-//   2: >= 42.0 C (recover < 40.5 C) -> 2500 mA
-//   3: >= 43.0 C (recover < 41.5 C) -> 1800 mA
-//   4: >= 44.0 C (recover < 42.5 C) -> 1500 mA
-//   5: >= 45.0 C (recover < 43.5 C) ->  900 mA
+//   0: < 40.5 C (recover < 39.7 C) -> full boost 6000 mA (~5.6 A) / normal 3000 mA
+//   1: >= 40.5 C (recover < 39.7 C) -> warm taper for boost (4500 mA) / normal 3000 mA
+//   2: >= 42.0 C (recover < 41.2 C) -> 2500 mA
+//   3: >= 43.0 C (recover < 42.2 C) -> 1800 mA
+//   4: >= 44.0 C (recover < 43.2 C) -> 1500 mA
+//   5: >= 45.0 C (recover < 44.2 C) ->  900 mA
 static int updateThermalTier(int curTier, int tempDeciC) {
     // Immediate step-up on crossing upper threshold
     int upTier = 0;
@@ -493,16 +493,16 @@ static int updateThermalTier(int curTier, int tempDeciC) {
     else if (tempDeciC >= 440) upTier = 4;
     else if (tempDeciC >= 430) upTier = 3;
     else if (tempDeciC >= 420) upTier = 2;
-    else if (tempDeciC >= 400) upTier = 1;
+    else if (tempDeciC >= 405) upTier = 1;
     if (upTier > curTier) return upTier;
 
-    // Hysteresis step-down (1.5 C = 15 decidegrees below entry threshold)
+    // Responsive 0.8 C hysteresis step-down so boost reliably recovers after cooling down
     int tier = curTier;
-    if (tier >= 5 && tempDeciC < 435) tier = 4;
-    if (tier >= 4 && tempDeciC < 425) tier = 3;
-    if (tier >= 3 && tempDeciC < 415) tier = 2;
-    if (tier >= 2 && tempDeciC < 405) tier = 1;
-    if (tier >= 1 && tempDeciC < 385) tier = 0;
+    if (tier >= 5 && tempDeciC < 442) tier = 4;
+    if (tier >= 4 && tempDeciC < 432) tier = 3;
+    if (tier >= 3 && tempDeciC < 422) tier = 2;
+    if (tier >= 2 && tempDeciC < 412) tier = 1;
+    if (tier >= 1 && tempDeciC < 397) tier = 0;
     return tier;
 }
 
@@ -546,6 +546,7 @@ struct ChargerState {
     bool boostActive = false;
     bool settingsSmartChg = false;
     int64_t boostEndMonoSec = 0;
+    int64_t lastBoostTickSec = 0;
     int smartChgMode = 0;
 
     // Thermal & Hardware applied state tracking
@@ -681,24 +682,41 @@ static HwSnapshot readHwSnapshot(bool bypassActive) {
 // Apply all desired hardware controls (smart_chg, night_charging, constant_charge_current_max,
 // charge_control_limit). Called under gState.mu lock.
 static void applyHardwareLocked(const HwSnapshot& hw, int64_t nowSec) {
-    // 1. Auto-cancel boost on unplug, timer expiry, or bypass enable
+    // 0. Update thermal tier first (so boost timer pause knows if we are cooling down >= 42 C)
+    int prevTier = gState.thermalTier;
+    gState.thermalTier = updateThermalTier(gState.thermalTier, hw.tempDeciC);
+
+    // 1. Auto-cancel boost on unplug, timer expiry, or bypass enable.
+    //    While thermally throttled (tier >= 2, >= 42 C), pause boost countdown so cooling down
+    //    never expires the boost window before speed can ramp back up!
     if (gState.boostActive) {
         if (!gState.dryRun && !hw.usbOnline) {
             BRIDGE_LOG_BOOT("Speed-up boost auto-cancelled (charger unplugged)");
             gState.boostActive = false;
             gState.boostEndMonoSec = 0;
-            gState.smartChgMode = 0;
+            gState.lastBoostTickSec = 0;
+            gState.smartChgMode = gState.settingsSmartChg ? 3 : 0;
         } else if (gState.bypassRequested) {
             BRIDGE_LOG_BOOT("Speed-up boost auto-cancelled (bypass charging enabled)");
             gState.boostActive = false;
             gState.boostEndMonoSec = 0;
-            gState.smartChgMode = 0;
-        } else if (nowSec >= gState.boostEndMonoSec) {
-            BRIDGE_LOG_BOOT("Speed-up boost finished (10-minute window elapsed) -> returning to normal 3000mA cap");
-            gState.boostActive = false;
-            gState.boostEndMonoSec = 0;
-            gState.smartChgMode = 0;
+            gState.lastBoostTickSec = 0;
+            gState.smartChgMode = gState.settingsSmartChg ? 3 : 0;
+        } else {
+            if (gState.thermalTier >= 2 && gState.lastBoostTickSec > 0 && nowSec > gState.lastBoostTickSec) {
+                gState.boostEndMonoSec += (nowSec - gState.lastBoostTickSec);
+            }
+            gState.lastBoostTickSec = nowSec;
+            if (nowSec >= gState.boostEndMonoSec) {
+                BRIDGE_LOG_BOOT("Speed-up boost finished (window elapsed) -> returning to normal 3000mA cap");
+                gState.boostActive = false;
+                gState.boostEndMonoSec = 0;
+                gState.lastBoostTickSec = 0;
+                gState.smartChgMode = gState.settingsSmartChg ? 3 : 0;
+            }
         }
+    } else {
+        gState.lastBoostTickSec = 0;
     }
 
     // Detect plug state transition for clean re-application
@@ -749,9 +767,7 @@ static void applyHardwareLocked(const HwSnapshot& hw, int64_t nowSec) {
         gState.lastAppliedNightChg = wantNightChg;
     }
 
-    // 3. Compute thermal tier (with 1.5 C recovery hysteresis) and target current level
-    int prevTier = gState.thermalTier;
-    gState.thermalTier = updateThermalTier(gState.thermalTier, hw.tempDeciC);
+    // 3. Compute target current level from thermal tier & boost state
     int targetLevel = computeThermalLevel(gState.thermalTier, gState.boostActive, gState.slowChgEnabled);
 
     if (gState.thermalTier != prevTier) {
@@ -761,7 +777,22 @@ static void applyHardwareLocked(const HwSnapshot& hw, int64_t nowSec) {
     }
 
     if (!gState.dryRun && hw.usbOnline && !gState.bypassRequested && gState.mmiChgEnabled) {
-        // Check actual kernel level so we automatically re-apply after tanzanite's 60s boot quirk!
+        // Always enforce BOTH charge_control_limit (TEMP_THERMAL_DAEMON_VOTER) and
+        // constant_charge_current_max (SIC_VOTER) while charging!
+        // Previously, leaving charge_control_limit untouched in normal mode allowed
+        // vendor thermal daemon to throttle normal charging down to 1800-2100 mA even
+        // when cool (< 40 C) or leave it stuck throttled after a 42 C+ cooldown.
+        int64_t curKernelLim = -1;
+        readSysfsInt(kSysBattThermalLim, curKernelLim);
+        if (curKernelLim != targetLevel || gState.lastAppliedThermalLimit != targetLevel) {
+            if (writeSysfsInt(kSysBattThermalLim, targetLevel)) {
+                gState.lastAppliedThermalLimit = targetLevel;
+                ALOGI("Set charge_control_limit=%d (was %lld, boost=%d tier=%d temp=%.1fC)",
+                      targetLevel, static_cast<long long>(curKernelLim),
+                      gState.boostActive ? 1 : 0, gState.thermalTier, hw.tempDeciC / 10.0);
+            }
+        }
+
         int64_t curKernelConst = -1;
         readSysfsInt(kSysBattConstCurr, curKernelConst);
         if (curKernelConst != targetLevel || gState.lastAppliedConstLevel != targetLevel) {
@@ -772,24 +803,9 @@ static void applyHardwareLocked(const HwSnapshot& hw, int64_t nowSec) {
                       hw.tempDeciC / 10.0, hw.ibatMa);
             }
         }
-
-        // Override charge_control_limit (TEMP_THERMAL_DAEMON_VOTER) during:
-        //   (a) Active 10-min boost (so full ~5.6 A isn't prematurely capped while cool < 42 C)
-        //   (b) Thermal safety tier >= 2 (>= 42 C, guaranteeing safe battery cool-down!)
-        if (gState.boostActive || gState.thermalTier >= 2) {
-            int64_t curKernelLim = -1;
-            readSysfsInt(kSysBattThermalLim, curKernelLim);
-            if (curKernelLim != targetLevel || gState.lastAppliedThermalLimit != targetLevel) {
-                if (writeSysfsInt(kSysBattThermalLim, targetLevel)) {
-                    gState.lastAppliedThermalLimit = targetLevel;
-                }
-            }
-        } else {
-            gState.lastAppliedThermalLimit = -1;
-        }
     } else if (gState.dryRun) {
         gState.lastAppliedConstLevel = targetLevel;
-        gState.lastAppliedThermalLimit = (gState.boostActive || gState.thermalTier >= 2) ? targetLevel : -1;
+        gState.lastAppliedThermalLimit = targetLevel;
     }
 }
 
@@ -798,18 +814,35 @@ static void kickSupervisorLocked() {
 }
 
 static void supervisorThreadMain() {
-    BRIDGE_LOG_BOOT("Charger supervisor thread started (1s thermal/boost/bypass control loop)");
+    BRIDGE_LOG_BOOT("Charger supervisor thread started (low-CPU adaptive poll: 3s idle / 1.5s normal / 0.5s boost)");
     std::unique_lock<std::mutex> lock(gState.mu);
     while (!gState.stopSupervisor) {
         bool bypass = gState.bypassRequested;
+        bool wasOnline = gState.wasUsbOnline;
+        bool hasPolicyPending = (gState.lastAppliedSmartChg == 0xFFFFFFFFu);
         lock.unlock();
+
+        // Fast-path when unplugged: read ONLY usb/online (1 sysfs read instead of 22!)
+        if (!wasOnline && !hasPolicyPending) {
+            int64_t online = 0;
+            if (readSysfsInt(kSysUsbOnline, online) && online == 0) {
+                lock.lock();
+                if (gState.stopSupervisor) break;
+                gState.cv.wait_for(lock, std::chrono::milliseconds(3000),
+                                   [] { return gState.stopSupervisor; });
+                continue;
+            }
+        }
+
         HwSnapshot hw = readHwSnapshot(bypass);
         int64_t now = monotonicSec();
         lock.lock();
         if (gState.stopSupervisor) break;
         applyHardwareLocked(hw, now);
-        auto sleepMs = gState.boostActive ? std::chrono::milliseconds(300)
-                                          : std::chrono::milliseconds(1000);
+        auto sleepMs = !hw.usbOnline
+                               ? std::chrono::milliseconds(3000)
+                               : (gState.boostActive ? std::chrono::milliseconds(500)
+                                                     : std::chrono::milliseconds(1500));
         gState.cv.wait_for(lock, sleepMs, [] { return gState.stopSupervisor; });
     }
     BRIDGE_LOG_BOOT("Charger supervisor thread exiting");
@@ -1067,6 +1100,7 @@ static int32_t handleSetCustomSelectChgMode(int32_t mode, bool enable) {
         }
         gState.boostActive = true;
         gState.boostEndMonoSec = now + kBoostDurationSec;
+        gState.lastBoostTickSec = now;
         gState.smartChgMode = 4;
         BRIDGE_LOG_BOOT("Lockscreen 'Hold to speed up' ACTIVATED (mode=4)! Boosting up to ~5.6A for %llds (soc=%d%%, temp=%.1f C)",
                         static_cast<long long>(kBoostDurationSec), hw.soc, hw.tempDeciC / 10.0);
@@ -1744,7 +1778,7 @@ static int runSelfTest() {
           transactIntOut(b, TX_getCustomSelectChgMode, curMode) && curMode == 3 &&
           !gState.boostActive);
 
-    // Thermal curve + hysteresis verification
+    // Thermal curve + responsive hysteresis + boost timer pause verification
     int tier = 0;
     tier = updateThermalTier(tier, 350); // 35.0 C
     check("Thermal 35C normal=lvl6(3000mA), boost=lvl0(6000mA/~5.6A)",
@@ -1767,16 +1801,44 @@ static int runSelfTest() {
     tier = updateThermalTier(tier, 452); // 45.2 C
     check("Thermal 45.2C protects at lvl13(900mA)",
           tier == 5 && computeThermalLevel(tier, true, false) == 13);
-    // Hysteresis: 44.0 C stays at tier 5 (> 43.5 C), 43.2 C steps down to tier 4!
+    // Responsive 0.8 C hysteresis: 44.5 C stays at tier 5 (>= 44.2 C), 44.0 C steps down to tier 4!
+    tier = updateThermalTier(tier, 445);
+    check("Thermal hysteresis 44.5C holds tier 5", tier == 5);
     tier = updateThermalTier(tier, 440);
-    check("Thermal hysteresis 44.0C holds tier 5", tier == 5);
-    tier = updateThermalTier(tier, 432);
-    check("Thermal hysteresis 43.2C steps down to tier 4 (1500mA)", tier == 4);
-    tier = updateThermalTier(tier, 412);
-    check("Thermal hysteresis 41.2C steps down to tier 2 (2500mA)", tier == 2);
-    // Cools to 38.0 C -> recovers to tier 0
-    tier = updateThermalTier(tier, 380);
-    check("Thermal recovery 38.0C returns to tier 0", tier == 0);
+    check("Thermal hysteresis 44.0C steps down to tier 4 (1500mA)", tier == 4);
+    tier = updateThermalTier(tier, 420);
+    check("Thermal hysteresis 42.0C steps down to tier 2 (2500mA)", tier == 2);
+    tier = updateThermalTier(tier, 410);
+    check("Thermal recovery 41.0C resumes boost lvl3 (4500mA)",
+          tier == 1 && computeThermalLevel(tier, true, false) == 3);
+    tier = updateThermalTier(tier, 395);
+    check("Thermal recovery 39.5C resumes full boost lvl0 (6000mA)",
+          tier == 0 && computeThermalLevel(tier, true, false) == 0);
+    // Verify boost timer pauses while thermally throttled (>= 42 C) and recovers cleanly
+    {
+        HwSnapshot hotHw{};
+        hotHw.usbOnline = true;
+        hotHw.tempDeciC = 425;
+        gState.boostActive = true;
+        gState.thermalTier = 0;
+        gState.boostEndMonoSec = 1000 + kBoostDurationSec;
+        gState.lastBoostTickSec = 1000;
+        applyHardwareLocked(hotHw, 2000); // 1000s spent cooling at 42.5 C
+        bool pausedOk = gState.boostActive && gState.thermalTier == 2 &&
+                        gState.lastAppliedThermalLimit == 8 && gState.lastAppliedConstLevel == 8 &&
+                        gState.boostEndMonoSec == (2000 + kBoostDurationSec);
+        HwSnapshot coolHw{};
+        coolHw.usbOnline = true;
+        coolHw.tempDeciC = 395;
+        applyHardwareLocked(coolHw, 2010);
+        bool resumeOk = gState.boostActive && gState.thermalTier == 0 &&
+                        gState.lastAppliedThermalLimit == 0 && gState.lastAppliedConstLevel == 0;
+        gState.boostActive = false;
+        applyHardwareLocked(coolHw, 2020);
+        bool normalEnforcesBoth = (gState.lastAppliedConstLevel == 6 && gState.lastAppliedThermalLimit == 6);
+        check("Boost pauses timer during 42C+ cooldown & resumes 6000mA on cool", pausedOk && resumeOk);
+        check("Normal mode enforces BOTH const_curr=6 and charge_control_limit=6", normalEnforcesBoth);
+    }
 
     // 7. Live readback sanity
     int32_t soc = -1, temp = 0, vbat = 0, soh = 0;
